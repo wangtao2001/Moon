@@ -1,0 +1,13 @@
+# Build outputs
+/dist/
+
+# Local icon-generation script and generated preview assets
+/tools/
+/assets/
+
+# Temporary validation and editor/OS files
+/.validation/
+/.vs/
+*.user
+Thumbs.db
+.DS_Store
