@@ -54,16 +54,21 @@ namespace Moon
     public sealed class RelayConfig
     {
         public const int DefaultFixedPort = 22222;
+        public const int DefaultWarmIntervalSeconds = 210;
 
         public int FixedPort { get; set; }
         public bool ManualMode { get; set; }
         public int LockedPort { get; set; }
+        public bool KeepWarm { get; set; }
+        public int WarmIntervalSeconds { get; set; }
 
         public RelayConfig()
         {
             FixedPort = DefaultFixedPort;
             ManualMode = false;
             LockedPort = 0;
+            KeepWarm = false;
+            WarmIntervalSeconds = DefaultWarmIntervalSeconds;
         }
 
         public static bool IsValidPort(int port)
@@ -121,6 +126,23 @@ namespace Moon
                             config.LockedPort = parsed;
                         }
                     }
+                    else if (key == "keepwarm")
+                    {
+                        config.KeepWarm =
+                            string.Equals(value, "1", StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(value, "true", StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(value, "yes", StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(value, "on", StringComparison.OrdinalIgnoreCase);
+                    }
+                    else if (key == "warmintervalseconds")
+                    {
+                        int parsed;
+                        if (int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out parsed) &&
+                            parsed >= 60 && parsed <= 270)
+                        {
+                            config.WarmIntervalSeconds = parsed;
+                        }
+                    }
                 }
 
                 config.ManualMode = manual && config.LockedPort > 0;
@@ -152,7 +174,9 @@ namespace Moon
                 "[relay]",
                 "FixedPort=" + FixedPort.ToString(CultureInfo.InvariantCulture),
                 "Mode=" + (ManualMode ? "manual" : "auto"),
-                "LockedPort=" + (ManualMode ? LockedPort : 0).ToString(CultureInfo.InvariantCulture)
+                "LockedPort=" + (ManualMode ? LockedPort : 0).ToString(CultureInfo.InvariantCulture),
+                "KeepWarm=" + (KeepWarm ? "1" : "0"),
+                "WarmIntervalSeconds=" + WarmIntervalSeconds.ToString(CultureInfo.InvariantCulture)
             };
             File.WriteAllLines(path, lines, new UTF8Encoding(false));
         }
@@ -262,6 +286,8 @@ namespace Moon
         private const int AfInet = 2;
         private const int AfInet6 = 23;
         private const int TcpTableOwnerPidListener = 3;
+        private const int TcpTableOwnerPidAll = 5;
+        private const int TcpStateEstablished = 5;
         private const uint ErrorInsufficientBuffer = 122;
 
         [DllImport("iphlpapi.dll", SetLastError = true)]
@@ -293,6 +319,115 @@ namespace Moon
             ReadTable(AfInet, false, processNameCache, found);
             ReadTable(AfInet6, true, processNameCache, found);
             return found.Values.OrderBy(item => item.Port).ToList();
+        }
+
+        // Counts the tunnel process's accepted ESTABLISHED sockets per listen port.
+        // This includes direct Xshell clients and connections relayed by Moon.
+        public static Dictionary<int, int> GetActiveConnectionCounts(IList<TunnelListenerInfo> listeners)
+        {
+            Dictionary<int, int> counts = new Dictionary<int, int>();
+            if (listeners == null || listeners.Count == 0)
+            {
+                return counts;
+            }
+
+            HashSet<int> tunnelPids = new HashSet<int>();
+            HashSet<int> ports = new HashSet<int>();
+            foreach (TunnelListenerInfo listener in listeners)
+            {
+                tunnelPids.Add(listener.Pid);
+                ports.Add(listener.Port);
+                counts[listener.Port] = 0;
+            }
+
+            CountEstablishedRows(AfInet, false, tunnelPids, ports, counts);
+            CountEstablishedRows(AfInet6, true, tunnelPids, ports, counts);
+            return counts;
+        }
+
+        private static void CountEstablishedRows(
+            int addressFamily,
+            bool ipv6,
+            HashSet<int> tunnelPids,
+            HashSet<int> ports,
+            Dictionary<int, int> counts)
+        {
+            int bufferSize = 0;
+            for (int attempt = 0; attempt < 3; attempt++)
+            {
+                uint result = GetExtendedTcpTable(
+                    IntPtr.Zero,
+                    ref bufferSize,
+                    false,
+                    addressFamily,
+                    TcpTableOwnerPidAll,
+                    0);
+                if (result != ErrorInsufficientBuffer && result != 0)
+                {
+                    throw new Win32Exception((int)result, "GetExtendedTcpTable failed while sizing connections.");
+                }
+                if (bufferSize <= 0)
+                {
+                    return;
+                }
+
+                IntPtr buffer = Marshal.AllocHGlobal(bufferSize);
+                try
+                {
+                    result = GetExtendedTcpTable(
+                        buffer,
+                        ref bufferSize,
+                        false,
+                        addressFamily,
+                        TcpTableOwnerPidAll,
+                        0);
+                    if (result == ErrorInsufficientBuffer)
+                    {
+                        continue;
+                    }
+                    if (result != 0)
+                    {
+                        throw new Win32Exception((int)result, "GetExtendedTcpTable failed while reading connections.");
+                    }
+
+                    int count = Marshal.ReadInt32(buffer, 0);
+                    if (count < 0)
+                    {
+                        return;
+                    }
+
+                    int rowSize = ipv6 ? 56 : 24;
+                    for (int i = 0; i < count; i++)
+                    {
+                        IntPtr row = IntPtr.Add(buffer, 4 + i * rowSize);
+                        int state = Marshal.ReadInt32(row, ipv6 ? 48 : 0);
+                        if (state != TcpStateEstablished)
+                        {
+                            continue;
+                        }
+
+                        int pid = Marshal.ReadInt32(row, ipv6 ? 52 : 20);
+                        if (!tunnelPids.Contains(pid))
+                        {
+                            continue;
+                        }
+
+                        int rawPort = Marshal.ReadInt32(row, ipv6 ? 20 : 8);
+                        int port = (int)(ushort)IPAddress.NetworkToHostOrder((short)(rawPort & 0xFFFF));
+                        if (ports.Contains(port))
+                        {
+                            counts[port] = counts[port] + 1;
+                        }
+                    }
+                    return;
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(buffer);
+                }
+            }
+
+            throw new Win32Exception((int)ErrorInsufficientBuffer, "The TCP connection table changed while it was being read.");
         }
 
         private static void ReadTable(
@@ -667,20 +802,176 @@ namespace Moon
 
         public int? GetSelectedPort(bool manualMode, int lockedPort)
         {
+            return GetSelectedPort(manualMode, lockedPort, null);
+        }
+
+        public int? GetSelectedPort(bool manualMode, int lockedPort, ICollection<int> excludedPorts)
+        {
+            return GetSelectedPort(manualMode, lockedPort, excludedPorts, null);
+        }
+
+        public int? GetSelectedPort(
+            bool manualMode,
+            int lockedPort,
+            ICollection<int> excludedPorts,
+            ICollection<int> preferredPorts)
+        {
             if (manualMode)
             {
                 return _active.ContainsKey(lockedPort) ? (int?)lockedPort : null;
             }
 
             TrackedTunnelPort newest = null;
+            TrackedTunnelPort newestPreferred = null;
             foreach (TrackedTunnelPort candidate in _active.Values)
             {
+                if (excludedPorts != null && excludedPorts.Contains(candidate.Port))
+                {
+                    continue;
+                }
                 if (newest == null || candidate.Sequence > newest.Sequence)
                 {
                     newest = candidate;
                 }
+                if (preferredPorts != null && preferredPorts.Contains(candidate.Port) &&
+                    (newestPreferred == null || candidate.Sequence > newestPreferred.Sequence))
+                {
+                    newestPreferred = candidate;
+                }
+            }
+            if (newestPreferred != null)
+            {
+                return newestPreferred.Port;
             }
             return newest == null ? (int?)null : newest.Port;
+        }
+    }
+
+    public enum BackendHealthStatus
+    {
+        Unknown,
+        Probing,
+        Healthy,
+        Failed
+    }
+
+    public sealed class BackendHealthInfo
+    {
+        public BackendHealthStatus Status { get; set; }
+        public string Detail { get; set; }
+        public DateTime CheckedAtUtc { get; set; }
+        public int ConsecutiveFailures { get; set; }
+
+        public BackendHealthInfo()
+        {
+            Status = BackendHealthStatus.Unknown;
+            Detail = string.Empty;
+            CheckedAtUtc = DateTime.MinValue;
+            ConsecutiveFailures = 0;
+        }
+    }
+
+    public sealed class BackendProbeResult
+    {
+        public int Port { get; set; }
+        public BackendHealthStatus Status { get; set; }
+        public string Detail { get; set; }
+        public DateTime CheckedAtUtc { get; set; }
+
+        public BackendProbeResult()
+        {
+            Detail = string.Empty;
+        }
+    }
+
+    public static class TunnelProbe
+    {
+        public static async Task<BackendProbeResult> ProbeAsync(int port, int timeoutMs)
+        {
+            BackendProbeResult result = new BackendProbeResult();
+            result.Port = port;
+            result.Status = BackendHealthStatus.Failed;
+            result.CheckedAtUtc = DateTime.UtcNow;
+
+            if (!RelayConfig.IsValidPort(port) || timeoutMs < 100)
+            {
+                result.Detail = "探测参数无效";
+                return result;
+            }
+
+            TcpClient client = new TcpClient();
+            try
+            {
+                client.NoDelay = true;
+                Task connectTask = client.ConnectAsync(IPAddress.Loopback, port);
+                Task connectTimeout = Task.Delay(timeoutMs);
+                Task connected = await Task.WhenAny(connectTask, connectTimeout).ConfigureAwait(false);
+                if (connected != connectTask)
+                {
+                    result.Detail = "连接超时";
+                    return result;
+                }
+                await connectTask.ConfigureAwait(false);
+
+                NetworkStream stream = client.GetStream();
+                byte[] buffer = new byte[256];
+                using (CancellationTokenSource timeout = new CancellationTokenSource(timeoutMs))
+                {
+                    Task<int> readTask = stream.ReadAsync(buffer, 0, buffer.Length, timeout.Token);
+                    Task readTimeout = Task.Delay(timeoutMs);
+                    Task finished = await Task.WhenAny(readTask, readTimeout).ConfigureAwait(false);
+                    if (finished != readTask)
+                    {
+                        timeout.Cancel();
+                        result.Detail = "已连接，但等待 SSH banner 超时";
+                        return result;
+                    }
+
+                    int count = await readTask.ConfigureAwait(false);
+                    if (count <= 0)
+                    {
+                        result.Detail = "连接已建立，但对端未返回 SSH banner";
+                        return result;
+                    }
+
+                    string response = Encoding.ASCII.GetString(buffer, 0, count);
+                    int lineEnd = response.IndexOfAny(new char[] { '\r', '\n' });
+                    string banner = (lineEnd >= 0 ? response.Substring(0, lineEnd) : response).Trim();
+                    if (banner.StartsWith("SSH-", StringComparison.Ordinal))
+                    {
+                        result.Status = BackendHealthStatus.Healthy;
+                        result.Detail = banner.Length <= 120 ? banner : banner.Substring(0, 120);
+                    }
+                    else
+                    {
+                        result.Detail = "端口有响应，但未返回 SSH banner";
+                    }
+                }
+            }
+            catch (SocketException ex)
+            {
+                result.Detail = "连接失败：" + ex.SocketErrorCode.ToString();
+            }
+            catch (OperationCanceledException)
+            {
+                result.Detail = "等待 SSH banner 超时";
+            }
+            catch (Exception ex)
+            {
+                result.Detail = "探测失败：" + ex.GetType().Name;
+            }
+            finally
+            {
+                try
+                {
+                    client.Close();
+                }
+                catch
+                {
+                }
+                result.CheckedAtUtc = DateTime.UtcNow;
+            }
+            return result;
         }
     }
 

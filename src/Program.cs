@@ -7,13 +7,14 @@ using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
 [assembly: AssemblyTitle("Moon")]
-[assembly: AssemblyDescription("堡垒机隧道端口发现与固定入口转发")]
-[assembly: AssemblyVersion("1.1.0.0")]
-[assembly: AssemblyFileVersion("1.1.0.0")]
+[assembly: AssemblyDescription("堡垒机隧道端口发现、保活与固定入口转发")]
+[assembly: AssemblyVersion("1.2.3.0")]
+[assembly: AssemblyFileVersion("1.2.3.0")]
 
 namespace Moon
 {
@@ -113,6 +114,8 @@ namespace Moon
         private static readonly Color AccentColor = Color.FromArgb(24, 128, 74);
         private static readonly Color WarningColor = Color.FromArgb(181, 91, 12);
         private static readonly Color ErrorColor = Color.FromArgb(184, 48, 48);
+        private const int BackendIdleTimeoutSeconds = 300;
+        private const int ProbeTimeoutMs = 2200;
         private static readonly int TaskbarCreatedMessage = unchecked((int)RegisterWindowMessageW("TaskbarCreated"));
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
@@ -136,24 +139,39 @@ namespace Moon
         private bool _reallyExit;
         private bool _hintPending;
         private bool _discoveryErrorLogged;
+        private bool _connectionCountErrorLogged;
+        private bool _syncingSelection;
         private DateTime _trayPromotionUntilUtc;
         private bool _trayPromotionLogged;
         private volatile bool _exiting;
         private volatile int _selectedBackendPort;
+        private bool _keepWarm;
+        private int _warmIntervalSeconds;
+        private int _warmGeneration;
+        private readonly Dictionary<int, PortRuntimeState> _runtimeStates = new Dictionary<int, PortRuntimeState>();
+
+        private sealed class PortRuntimeState
+        {
+            public int LastConnectionCount;
+            public bool ExpiryKnown;
+            public DateTime? IdleSinceUtc;
+            public DateTime LastWarmReferenceUtc;
+            public bool ProbeInFlight;
+            public BackendHealthInfo Health = new BackendHealthInfo();
+        }
 
         private System.Windows.Forms.Timer _timer;
         private NotifyIcon _notifyIcon;
+        private ToolTip _toolTip;
         private Label _lblFixedValue;
         private Label _lblRouteValue;
-        private Label _lblSummary;
         private DataGridView _grid;
         private Button _btnRefresh;
-        private RadioButton _rbAuto;
-        private RadioButton _rbManual;
-        private Button _btnLock;
+        private CheckBox _chkAutoFollow;
         private TextBox _txtFixedPort;
         private Button _btnApply;
         private CheckBox _chkAutoStart;
+        private CheckBox _chkKeepWarm;
 
         public MainForm(FileLog log, bool startMinimized, EventWaitHandle showWindowEvent)
         {
@@ -161,6 +179,10 @@ namespace Moon
             _config = RelayConfig.Load(AppPaths.ConfigFile);
             _manualMode = _config.ManualMode;
             _lockedPort = _config.LockedPort;
+            _keepWarm = _config.KeepWarm;
+            _warmIntervalSeconds = _config.WarmIntervalSeconds > 0
+                ? _config.WarmIntervalSeconds
+                : RelayConfig.DefaultWarmIntervalSeconds;
             _tracker = new TunnelPortTracker();
             _startMinimized = startMinimized;
             _showWindowEvent = showWindowEvent;
@@ -236,7 +258,7 @@ namespace Moon
         {
             this.SuspendLayout();
             this.Text = "Moon";
-            this.ClientSize = new Size(716, 488);
+            this.ClientSize = new Size(740, 518);
             this.StartPosition = FormStartPosition.CenterScreen;
             this.FormBorderStyle = FormBorderStyle.FixedSingle;
             this.MaximizeBox = false;
@@ -252,12 +274,12 @@ namespace Moon
             title.Font = new Font(this.Font.FontFamily, 15F, FontStyle.Bold);
             title.ForeColor = TextColor;
             title.AutoSize = true;
-            title.Location = new Point(18, 14);
+            title.Location = new Point(20, 14);
             this.Controls.Add(title);
 
             Panel card = new Panel();
-            card.Location = new Point(18, 54);
-            card.Size = new Size(680, 102);
+            card.Location = new Point(20, 54);
+            card.Size = new Size(700, 84);
             card.BackColor = CardColor;
             card.BorderStyle = BorderStyle.FixedSingle;
             this.Controls.Add(card);
@@ -281,7 +303,7 @@ namespace Moon
             routeCaption.Text = "转发到";
             routeCaption.ForeColor = MutedColor;
             routeCaption.AutoSize = true;
-            routeCaption.Location = new Point(264, 10);
+            routeCaption.Location = new Point(260, 10);
             card.Controls.Add(routeCaption);
 
             _lblRouteValue = new Label();
@@ -290,38 +312,29 @@ namespace Moon
             _lblRouteValue.ForeColor = WarningColor;
             _lblRouteValue.AutoSize = false;
             _lblRouteValue.AutoEllipsis = true;
-            _lblRouteValue.Size = new Size(390, 28);
-            _lblRouteValue.Location = new Point(264, 29);
+            _lblRouteValue.Size = new Size(420, 28);
+            _lblRouteValue.Location = new Point(260, 29);
             card.Controls.Add(_lblRouteValue);
-
-            _lblSummary = new Label();
-            _lblSummary.Text = "自动模式 · 等待网页发起会话";
-            _lblSummary.ForeColor = WarningColor;
-            _lblSummary.AutoSize = false;
-            _lblSummary.AutoEllipsis = true;
-            _lblSummary.Size = new Size(646, 21);
-            _lblSummary.Location = new Point(14, 68);
-            card.Controls.Add(_lblSummary);
 
             Label section = new Label();
             section.Text = "堡垒机隧道端口";
             section.Font = new Font(this.Font.FontFamily, 10F, FontStyle.Bold);
             section.ForeColor = TextColor;
             section.AutoSize = true;
-            section.Location = new Point(20, 171);
+            section.Location = new Point(20, 152);
             this.Controls.Add(section);
 
             _btnRefresh = new Button();
             _btnRefresh.Text = "刷新";
-            _btnRefresh.Location = new Point(608, 164);
-            _btnRefresh.Size = new Size(90, 29);
+            _btnRefresh.Location = new Point(640, 145);
+            _btnRefresh.Size = new Size(80, 29);
             _btnRefresh.UseVisualStyleBackColor = true;
             _btnRefresh.Click += OnRefreshClicked;
             this.Controls.Add(_btnRefresh);
 
             _grid = new DataGridView();
-            _grid.Location = new Point(18, 199);
-            _grid.Size = new Size(680, 184);
+            _grid.Location = new Point(20, 180);
+            _grid.Size = new Size(700, 184);
             _grid.AllowUserToAddRows = false;
             _grid.AllowUserToDeleteRows = false;
             _grid.AllowUserToResizeRows = false;
@@ -362,16 +375,16 @@ namespace Moon
             pidColumn.SortMode = DataGridViewColumnSortMode.NotSortable;
             _grid.Columns.Add(pidColumn);
 
-            DataGridViewTextBoxColumn seenColumn = new DataGridViewTextBoxColumn();
-            seenColumn.Name = "colSeen";
-            seenColumn.HeaderText = "首次发现";
-            seenColumn.Width = 140;
-            seenColumn.SortMode = DataGridViewColumnSortMode.NotSortable;
-            _grid.Columns.Add(seenColumn);
+            DataGridViewTextBoxColumn retentionColumn = new DataGridViewTextBoxColumn();
+            retentionColumn.Name = "colRetention";
+            retentionColumn.HeaderText = "回收倒计时";
+            retentionColumn.Width = 128;
+            retentionColumn.SortMode = DataGridViewColumnSortMode.NotSortable;
+            _grid.Columns.Add(retentionColumn);
 
             DataGridViewTextBoxColumn activeColumn = new DataGridViewTextBoxColumn();
             activeColumn.Name = "colActive";
-            activeColumn.HeaderText = "活动连接";
+            activeColumn.HeaderText = "隧道连接";
             activeColumn.Width = 90;
             activeColumn.SortMode = DataGridViewColumnSortMode.NotSortable;
             _grid.Columns.Add(activeColumn);
@@ -382,78 +395,96 @@ namespace Moon
             stateColumn.AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill;
             stateColumn.SortMode = DataGridViewColumnSortMode.NotSortable;
             _grid.Columns.Add(stateColumn);
-            _grid.SelectionChanged += delegate { UpdateLockButton(); };
+            _grid.SelectionChanged += OnGridSelectionChanged;
             this.Controls.Add(_grid);
 
-            _rbAuto = new RadioButton();
-            _rbAuto.Text = "自动（最新）";
-            _rbAuto.AutoSize = true;
-            _rbAuto.Checked = true;
-            _rbAuto.Location = new Point(20, 397);
-            _rbAuto.CheckedChanged += OnAutoModeChanged;
-            this.Controls.Add(_rbAuto);
+            _toolTip = new ToolTip();
+            _toolTip.AutoPopDelay = 15000;
+            _toolTip.InitialDelay = 350;
+            _toolTip.ReshowDelay = 100;
 
-            _rbManual = new RadioButton();
-            _rbManual.Text = "手动锁定";
-            _rbManual.AutoSize = true;
-            _rbManual.Location = new Point(140, 397);
-            _rbManual.CheckedChanged += OnManualModeChanged;
-            this.Controls.Add(_rbManual);
+            Panel controlCard = new Panel();
+            controlCard.Location = new Point(20, 378);
+            controlCard.Size = new Size(700, 114);
+            controlCard.BackColor = CardColor;
+            controlCard.BorderStyle = BorderStyle.FixedSingle;
+            this.Controls.Add(controlCard);
 
-            _btnLock = new Button();
-            _btnLock.Text = "锁定所选端口";
-            _btnLock.Location = new Point(250, 393);
-            _btnLock.Size = new Size(126, 29);
-            _btnLock.UseVisualStyleBackColor = true;
-            _btnLock.Click += OnLockSelected;
-            this.Controls.Add(_btnLock);
+            _chkAutoFollow = new CheckBox();
+            _chkAutoFollow.Text = "自动跟随最新端口";
+            _chkAutoFollow.AutoSize = true;
+            _chkAutoFollow.Location = new Point(16, 12);
+            _chkAutoFollow.Checked = !_manualMode;
+            _chkAutoFollow.CheckedChanged += OnAutoFollowChanged;
+            controlCard.Controls.Add(_chkAutoFollow);
+            _toolTip.SetToolTip(
+                _chkAutoFollow,
+                "开启时新连接自动使用最新的可用端口。关闭后进入手动锁定，列表里选中的一行就是当前锁定端口；改选其他行会立即切换锁定。");
+
+            _chkKeepWarm = new CheckBox();
+            _chkKeepWarm.Text = "保持端口活跃";
+            _chkKeepWarm.AutoSize = true;
+            _chkKeepWarm.Location = new Point(162, 12);
+            _chkKeepWarm.CheckedChanged += OnKeepWarmChanged;
+            controlCard.Controls.Add(_chkKeepWarm);
+            _toolTip.SetToolTip(
+                _chkKeepWarm,
+                "每 " + _warmIntervalSeconds.ToString(CultureInfo.InvariantCulture) +
+                " 秒向每个无活动连接的隧道端口读取一次 SSH banner 后关闭。\r\n" +
+                "只用于保持本机 bh_am_pfe_tunnel 端口活跃；不能绕过堡垒机授权或延长已断开的 SSH 会话。");
+
+            Panel rule = new Panel();
+            rule.BackColor = Color.FromArgb(229, 233, 238);
+            rule.Location = new Point(16, 48);
+            rule.Size = new Size(668, 1);
+            controlCard.Controls.Add(rule);
 
             Label portCaption = new Label();
             portCaption.Text = "固定端口";
             portCaption.AutoSize = true;
-            portCaption.Location = new Point(20, 449);
-            this.Controls.Add(portCaption);
+            portCaption.Location = new Point(16, 75);
+            controlCard.Controls.Add(portCaption);
 
             _txtFixedPort = new TextBox();
-            _txtFixedPort.Location = new Point(88, 444);
+            _txtFixedPort.Location = new Point(84, 73);
             _txtFixedPort.Size = new Size(70, 27);
             _txtFixedPort.MaxLength = 5;
             _txtFixedPort.TextAlign = HorizontalAlignment.Center;
             _txtFixedPort.Text = _config.FixedPort.ToString(CultureInfo.InvariantCulture);
             _txtFixedPort.KeyPress += OnFixedPortKeyPress;
             _txtFixedPort.KeyDown += OnFixedPortKeyDown;
-            this.Controls.Add(_txtFixedPort);
+            controlCard.Controls.Add(_txtFixedPort);
 
             _btnApply = new Button();
             _btnApply.Text = "应用";
-            _btnApply.Location = new Point(166, 442);
-            _btnApply.Size = new Size(72, 29);
+            _btnApply.Location = new Point(160, 68);
+            _btnApply.Size = new Size(80, 29);
             _btnApply.UseVisualStyleBackColor = true;
             _btnApply.Click += OnApplyFixedPort;
-            this.Controls.Add(_btnApply);
+            controlCard.Controls.Add(_btnApply);
 
             _chkAutoStart = new CheckBox();
             _chkAutoStart.Text = "登录 Windows 后自动启动";
             _chkAutoStart.AutoSize = true;
-            _chkAutoStart.Location = new Point(256, 446);
+            _chkAutoStart.Location = new Point(320, 12);
             _chkAutoStart.CheckedChanged += OnAutoStartChanged;
-            this.Controls.Add(_chkAutoStart);
+            controlCard.Controls.Add(_chkAutoStart);
 
             Button logsButton = new Button();
             logsButton.Text = "日志";
-            logsButton.Location = new Point(516, 442);
-            logsButton.Size = new Size(82, 29);
+            logsButton.Location = new Point(514, 68);
+            logsButton.Size = new Size(80, 29);
             logsButton.UseVisualStyleBackColor = true;
             logsButton.Click += OnOpenLogs;
-            this.Controls.Add(logsButton);
+            controlCard.Controls.Add(logsButton);
 
             Button exitButton = new Button();
             exitButton.Text = "退出";
-            exitButton.Location = new Point(606, 442);
-            exitButton.Size = new Size(92, 29);
+            exitButton.Location = new Point(604, 68);
+            exitButton.Size = new Size(80, 29);
             exitButton.UseVisualStyleBackColor = true;
             exitButton.Click += delegate { ExitApplication(); };
-            this.Controls.Add(exitButton);
+            controlCard.Controls.Add(exitButton);
 
             this.ResumeLayout(false);
             this.PerformLayout();
@@ -490,6 +521,7 @@ namespace Moon
             _updatingUi = true;
             _txtFixedPort.Text = _config.FixedPort.ToString(CultureInfo.InvariantCulture);
             _chkAutoStart.Checked = AutoStartManager.IsEnabled();
+            _chkKeepWarm.Checked = _keepWarm;
             _updatingUi = false;
 
             TunnelRelayServer initialRelay;
@@ -559,6 +591,11 @@ namespace Moon
             if (_trayIcon != null)
             {
                 _trayIcon.Dispose();
+            }
+            if (_toolTip != null)
+            {
+                _toolTip.Dispose();
+                _toolTip = null;
             }
             _log.Info("应用退出。");
         }
@@ -821,23 +858,105 @@ namespace Moon
             int? hint = _hintPending ? _initialHintPort : null;
             _hintPending = false;
             TrackerUpdate update = _tracker.Update(snapshot, hint);
+
+            Dictionary<int, int> connectionCounts = null;
+            try
+            {
+                connectionCounts = TunnelDiscovery.GetActiveConnectionCounts(snapshot);
+                _connectionCountErrorLogged = false;
+            }
+            catch (Exception ex)
+            {
+                if (!_connectionCountErrorLogged)
+                {
+                    _connectionCountErrorLogged = true;
+                    _log.Warn("读取隧道连接数失败，暂时沿用上一次结果：" + ex.GetType().Name + ": " + ex.Message);
+                }
+            }
+
+            DateTime now = DateTime.UtcNow;
+            foreach (int port in update.Removed)
+            {
+                _runtimeStates.Remove(port);
+            }
             foreach (int port in update.Added)
             {
+                PortRuntimeState state = new PortRuntimeState();
+                state.ExpiryKnown = !update.Initial;
+                state.IdleSinceUtc = update.Initial ? (DateTime?)null : now;
+                state.LastWarmReferenceUtc = DateTime.MinValue;
+                _runtimeStates[port] = state;
                 _log.Info("发现隧道端口 127.0.0.1:" + port.ToString(CultureInfo.InvariantCulture) + "。");
+                if (!update.Initial)
+                {
+                    NotifyLifecycle("发现新的隧道端口：" + port.ToString(CultureInfo.InvariantCulture) + "。", ToolTipIcon.Info);
+                }
             }
             foreach (int port in update.Removed)
             {
                 _log.Info("隧道端口 " + port.ToString(CultureInfo.InvariantCulture) + " 已关闭。");
+                if (!update.Initial)
+                {
+                    NotifyLifecycle("隧道端口 " + port.ToString(CultureInfo.InvariantCulture) + " 已回收。", ToolTipIcon.Info);
+                }
             }
 
+            if (connectionCounts != null)
+            {
+                foreach (TrackedTunnelPort item in update.Active)
+                {
+                    PortRuntimeState state;
+                    if (!_runtimeStates.TryGetValue(item.Port, out state))
+                    {
+                        continue;
+                    }
+                    int count;
+                    connectionCounts.TryGetValue(item.Port, out count);
+                    int previous = state.LastConnectionCount;
+                    state.LastConnectionCount = count;
+                    if (count > 0)
+                    {
+                        state.ExpiryKnown = true;
+                        state.IdleSinceUtc = null;
+                        state.LastWarmReferenceUtc = now;
+                    }
+                    else if (previous > 0)
+                    {
+                        state.ExpiryKnown = true;
+                        state.IdleSinceUtc = now;
+                        state.LastWarmReferenceUtc = now;
+                    }
+                }
+            }
+
+            MaybeStartWarmProbes(update.Active, now);
             ApplySelection();
-            UpdateGrid(update.Active);
+            UpdateGrid(update.Active, now);
             UpdateStatus();
         }
 
         private void ApplySelection()
         {
-            int? selected = _tracker.GetSelectedPort(_manualMode, _lockedPort);
+            HashSet<int> excludedPorts = null;
+            HashSet<int> preferredPorts = null;
+            if (!_manualMode && _keepWarm)
+            {
+                excludedPorts = new HashSet<int>();
+                preferredPorts = new HashSet<int>();
+                foreach (KeyValuePair<int, PortRuntimeState> entry in _runtimeStates)
+                {
+                    if (entry.Value.Health.Status == BackendHealthStatus.Failed)
+                    {
+                        excludedPorts.Add(entry.Key);
+                    }
+                    else if (entry.Value.Health.Status == BackendHealthStatus.Healthy)
+                    {
+                        preferredPorts.Add(entry.Key);
+                    }
+                }
+            }
+
+            int? selected = _tracker.GetSelectedPort(_manualMode, _lockedPort, excludedPorts, preferredPorts);
             int newBackendPort = selected.HasValue ? selected.Value : 0;
             if (newBackendPort != _selectedBackendPort)
             {
@@ -856,12 +975,112 @@ namespace Moon
                 }
                 else
                 {
-                    _log.Warn("当前没有可用的堡垒机隧道端口，新连接会被关闭。");
+                    _log.Warn(
+                        !_manualMode && _keepWarm && excludedPorts != null && excludedPorts.Count > 0
+                            ? "端口探测失败且没有其他可用后端，新连接会被关闭。"
+                            : "当前没有可用的堡垒机隧道端口，新连接会被关闭。");
                 }
             }
         }
 
-        private void UpdateGrid(List<TrackedTunnelPort> active)
+        private void MaybeStartWarmProbes(List<TrackedTunnelPort> active, DateTime now)
+        {
+            if (!_keepWarm || _exiting)
+            {
+                return;
+            }
+
+            foreach (TrackedTunnelPort item in active)
+            {
+                PortRuntimeState state;
+                if (!_runtimeStates.TryGetValue(item.Port, out state))
+                {
+                    continue;
+                }
+                if (state.ProbeInFlight ||
+                    state.Health.Status == BackendHealthStatus.Failed ||
+                    state.LastConnectionCount > 0)
+                {
+                    continue;
+                }
+                if ((now - state.LastWarmReferenceUtc).TotalSeconds < _warmIntervalSeconds)
+                {
+                    continue;
+                }
+                StartBackendProbe(item.Port, state);
+            }
+        }
+
+        private void StartBackendProbe(int port, PortRuntimeState state)
+        {
+            state.ProbeInFlight = true;
+            state.Health.Status = BackendHealthStatus.Probing;
+            int generation = _warmGeneration;
+            _log.Info("开始端口保活探测：127.0.0.1:" + port.ToString(CultureInfo.InvariantCulture) + "。");
+            Task.Run(async delegate
+            {
+                BackendProbeResult result = await TunnelProbe.ProbeAsync(port, ProbeTimeoutMs).ConfigureAwait(false);
+                try
+                {
+                    if (!_exiting && IsHandleCreated)
+                    {
+                        BeginInvoke(new Action(delegate { CompleteBackendProbe(port, state, result, generation); }));
+                    }
+                }
+                catch
+                {
+                }
+            });
+        }
+
+        private void CompleteBackendProbe(int port, PortRuntimeState state, BackendProbeResult result, int generation)
+        {
+            PortRuntimeState current;
+            if (_exiting || !_runtimeStates.TryGetValue(port, out current) || !ReferenceEquals(current, state))
+            {
+                return;
+            }
+
+            state.ProbeInFlight = false;
+            if (!_keepWarm || generation != _warmGeneration)
+            {
+                state.Health = new BackendHealthInfo();
+                state.LastWarmReferenceUtc = DateTime.UtcNow;
+                RefreshSnapshot();
+                return;
+            }
+
+            int previousFailures = state.Health.ConsecutiveFailures;
+            state.Health.Status = result.Status;
+            state.Health.Detail = result.Detail;
+            state.Health.CheckedAtUtc = result.CheckedAtUtc;
+            state.Health.ConsecutiveFailures = result.Status == BackendHealthStatus.Healthy
+                ? 0
+                : previousFailures + 1;
+            state.LastWarmReferenceUtc = result.CheckedAtUtc;
+            state.IdleSinceUtc = result.CheckedAtUtc;
+            state.ExpiryKnown = true;
+
+            if (result.Status == BackendHealthStatus.Healthy)
+            {
+                _log.Info("保活探测成功：127.0.0.1:" + port.ToString(CultureInfo.InvariantCulture) + " 返回 " + result.Detail + "。");
+                if (previousFailures > 0)
+                {
+                    NotifyLifecycle("隧道端口 " + port.ToString(CultureInfo.InvariantCulture) + " 已恢复 SSH 响应。", ToolTipIcon.Info);
+                }
+            }
+            else
+            {
+                _log.Warn("保活探测失败：127.0.0.1:" + port.ToString(CultureInfo.InvariantCulture) + "：" + result.Detail + "。");
+                if (previousFailures == 0)
+                {
+                    NotifyLifecycle("隧道端口 " + port.ToString(CultureInfo.InvariantCulture) + " 探测失败，自动模式会跳过它。", ToolTipIcon.Warning);
+                }
+            }
+            RefreshSnapshot();
+        }
+
+        private void UpdateGrid(List<TrackedTunnelPort> active, DateTime now)
         {
             bool membershipChanged = active.Count != _displayedPorts.Count;
             if (!membershipChanged)
@@ -878,31 +1097,34 @@ namespace Moon
 
             if (membershipChanged)
             {
-                int? previousSelectedPort = GetSelectedRowPort();
-                _grid.Rows.Clear();
-                _displayedPorts.Clear();
-                foreach (TrackedTunnelPort item in active)
+                _syncingSelection = true;
+                try
                 {
-                    int rowIndex = _grid.Rows.Add(
-                        item.Port.ToString(CultureInfo.InvariantCulture),
-                        item.Pid.ToString(CultureInfo.InvariantCulture),
-                        item.FirstSeenUtc.ToLocalTime().ToString("HH:mm:ss", CultureInfo.InvariantCulture),
-                        "0",
-                        "可用");
-                    _grid.Rows[rowIndex].Tag = item.Port;
-                    _displayedPorts.Add(item.Port);
-                }
+                    _grid.Rows.Clear();
+                    _displayedPorts.Clear();
+                    foreach (TrackedTunnelPort item in active)
+                    {
+                        int rowIndex = _grid.Rows.Add(
+                            item.Port.ToString(CultureInfo.InvariantCulture),
+                            item.Pid.ToString(CultureInfo.InvariantCulture),
+                            "0",
+                            "—",
+                            "监听中");
+                        _grid.Rows[rowIndex].Tag = item.Port;
+                        _displayedPorts.Add(item.Port);
+                    }
 
-                int wantedPort = previousSelectedPort.HasValue ? previousSelectedPort.Value : _selectedBackendPort;
-                if (wantedPort > 0)
+                    if (_selectedBackendPort <= 0 || !SelectRowByPort(_selectedBackendPort))
+                    {
+                        _grid.ClearSelection();
+                    }
+                }
+                finally
                 {
-                    SelectRowByPort(wantedPort);
+                    _syncingSelection = false;
                 }
             }
 
-            Dictionary<int, int> counts = _relay == null
-                ? new Dictionary<int, int>()
-                : _relay.GetActiveBackendCounts();
             foreach (DataGridViewRow row in _grid.Rows)
             {
                 if (row.Tag == null)
@@ -910,21 +1132,98 @@ namespace Moon
                     continue;
                 }
                 int port = (int)row.Tag;
-                int count;
-                counts.TryGetValue(port, out count);
-                row.Cells["colActive"].Value = count.ToString(CultureInfo.InvariantCulture);
+                PortRuntimeState state;
+                if (!_runtimeStates.TryGetValue(port, out state))
+                {
+                    state = new PortRuntimeState();
+                }
+                row.Cells["colActive"].Value = state.LastConnectionCount.ToString(CultureInfo.InvariantCulture);
+                row.Cells["colRetention"].Value = FormatRetention(state, now);
+                row.Cells["colRetention"].Style.ForeColor = state.LastConnectionCount > 0
+                    ? MutedColor
+                    : (state.Health.Status == BackendHealthStatus.Failed ? ErrorColor : TextColor);
+
+                string stateText;
+                Color stateColor = MutedColor;
                 if (port == _selectedBackendPort)
                 {
-                    row.Cells["colState"].Value = _manualMode ? "当前转发 · 已锁定" : "当前转发 · 自动";
-                    row.Cells["colState"].Style.ForeColor = AccentColor;
+                    stateText = _manualMode ? "当前转发 · 已锁定" : "当前转发 · 自动";
+                    if (state.Health.Status == BackendHealthStatus.Healthy)
+                    {
+                        stateText += " · SSH 正常";
+                    }
+                    else if (state.Health.Status == BackendHealthStatus.Failed)
+                    {
+                        stateText += " · 探测失败";
+                    }
+                    stateColor = state.Health.Status == BackendHealthStatus.Failed ? ErrorColor : AccentColor;
+                }
+                else if (state.Health.Status == BackendHealthStatus.Healthy)
+                {
+                    stateText = "SSH 正常";
+                    stateColor = AccentColor;
+                }
+                else if (state.Health.Status == BackendHealthStatus.Failed)
+                {
+                    stateText = _manualMode ? "探测失败" : "探测失败 · 自动跳过";
+                    stateColor = ErrorColor;
+                }
+                else if (state.Health.Status == BackendHealthStatus.Probing)
+                {
+                    stateText = "检测中…";
+                    stateColor = WarningColor;
                 }
                 else
                 {
-                    row.Cells["colState"].Value = "可用";
-                    row.Cells["colState"].Style.ForeColor = MutedColor;
+                    stateText = _keepWarm ? "等待探测" : "监听中";
                 }
+                row.Cells["colState"].Value = stateText;
+                row.Cells["colState"].Style.ForeColor = stateColor;
             }
-            UpdateLockButton();
+        }
+
+        private static string FormatRetention(PortRuntimeState state, DateTime now)
+        {
+            if (state == null)
+            {
+                return "—";
+            }
+            if (state.LastConnectionCount > 0)
+            {
+                return "活跃中";
+            }
+            if (!state.ExpiryKnown || !state.IdleSinceUtc.HasValue)
+            {
+                return "计时未知";
+            }
+
+            double remainingSeconds =
+                BackendIdleTimeoutSeconds - (now - state.IdleSinceUtc.Value).TotalSeconds;
+            if (remainingSeconds <= 0)
+            {
+                return "等待回收";
+            }
+            int rounded = (int)Math.Ceiling(remainingSeconds);
+            return string.Format(
+                CultureInfo.InvariantCulture,
+                "{0:00}:{1:00}",
+                rounded / 60,
+                rounded % 60);
+        }
+
+        private void NotifyLifecycle(string message, ToolTipIcon icon)
+        {
+            if (_notifyIcon == null || _exiting || this.Visible)
+            {
+                return;
+            }
+            try
+            {
+                _notifyIcon.ShowBalloonTip(2500, "Moon", message, icon);
+            }
+            catch
+            {
+            }
         }
 
         private int? GetSelectedRowPort()
@@ -941,7 +1240,7 @@ namespace Moon
             return null;
         }
 
-        private void SelectRowByPort(int port)
+        private bool SelectRowByPort(int port)
         {
             foreach (DataGridViewRow row in _grid.Rows)
             {
@@ -949,47 +1248,36 @@ namespace Moon
                 {
                     row.Selected = true;
                     _grid.CurrentCell = row.Cells[0];
-                    return;
+                    return true;
                 }
             }
-        }
-
-        private void UpdateLockButton()
-        {
-            _btnLock.Enabled = _grid.SelectedRows.Count > 0 && GetSelectedRowPort().HasValue;
+            return false;
         }
 
         private void UpdateStatus()
         {
             _updatingUi = true;
-            _rbAuto.Checked = !_manualMode;
-            _rbManual.Checked = _manualMode;
+            _chkAutoFollow.Checked = !_manualMode;
             _updatingUi = false;
 
             string fixedAddress = "127.0.0.1:" + _config.FixedPort.ToString(CultureInfo.InvariantCulture);
             _lblFixedValue.Text = fixedAddress;
-            int activeConnections = _relay == null ? 0 : _relay.ActiveConnectionCount;
 
             bool listening = _relay != null && _relay.IsListening;
             if (!listening)
             {
                 _lblRouteValue.Text = "未监听";
                 _lblRouteValue.ForeColor = ErrorColor;
-                _lblSummary.Text = string.IsNullOrEmpty(_relayError)
-                    ? "固定入口尚未启动"
-                    : "固定入口 " + _config.FixedPort.ToString(CultureInfo.InvariantCulture) + " 启动失败：" + _relayError;
-                _lblSummary.ForeColor = ErrorColor;
             }
             else if (_selectedBackendPort > 0)
             {
+                PortRuntimeState selectedState;
+                _runtimeStates.TryGetValue(_selectedBackendPort, out selectedState);
+                BackendHealthStatus selectedHealth = selectedState == null
+                    ? BackendHealthStatus.Unknown
+                    : selectedState.Health.Status;
                 _lblRouteValue.Text = "127.0.0.1:" + _selectedBackendPort.ToString(CultureInfo.InvariantCulture);
-                _lblRouteValue.ForeColor = AccentColor;
-                _lblSummary.Text = string.Format(
-                    CultureInfo.InvariantCulture,
-                    "{0} · 活动连接 {1}",
-                    _manualMode ? "手动锁定模式" : "自动模式",
-                    activeConnections);
-                _lblSummary.ForeColor = MutedColor;
+                _lblRouteValue.ForeColor = selectedHealth == BackendHealthStatus.Failed ? ErrorColor : AccentColor;
             }
             else
             {
@@ -997,10 +1285,6 @@ namespace Moon
                     ? "锁定端口当前离线"
                     : "等待隧道";
                 _lblRouteValue.ForeColor = WarningColor;
-                _lblSummary.Text = _manualMode
-                    ? "手动锁定 :" + _lockedPort.ToString(CultureInfo.InvariantCulture) + " · 等待端口上线"
-                    : "自动模式 · 等待网页发起会话";
-                _lblSummary.ForeColor = WarningColor;
             }
 
             string trayText;
@@ -1042,25 +1326,57 @@ namespace Moon
             }
         }
 
-        private void OnAutoModeChanged(object sender, EventArgs e)
+        private void OnGridSelectionChanged(object sender, EventArgs e)
         {
-            if (_updatingUi || !_rbAuto.Checked || !_manualMode)
+            if (_syncingSelection || _updatingUi)
             {
                 return;
             }
-            _manualMode = false;
-            _lockedPort = 0;
-            _config.ManualMode = false;
-            _config.LockedPort = 0;
-            SaveConfig();
-            _log.Info("切换为自动跟随最新端口。");
-            RefreshSnapshot();
+            if (!_manualMode)
+            {
+                // In automatic mode the highlighted row always reflects the
+                // active route, never a separate pending selection.
+                _syncingSelection = true;
+                try
+                {
+                    if (_selectedBackendPort <= 0 || !SelectRowByPort(_selectedBackendPort))
+                    {
+                        _grid.ClearSelection();
+                    }
+                }
+                finally
+                {
+                    _syncingSelection = false;
+                }
+                return;
+            }
+            int? selected = GetSelectedRowPort();
+            if (selected.HasValue && selected.Value != _lockedPort)
+            {
+                SetManualLock(selected.Value);
+            }
         }
 
-        private void OnManualModeChanged(object sender, EventArgs e)
+        private void OnAutoFollowChanged(object sender, EventArgs e)
         {
-            if (_updatingUi || !_rbManual.Checked || _manualMode)
+            if (_updatingUi)
             {
+                return;
+            }
+
+            if (_chkAutoFollow.Checked)
+            {
+                if (!_manualMode)
+                {
+                    return;
+                }
+                _manualMode = false;
+                _lockedPort = 0;
+                _config.ManualMode = false;
+                _config.LockedPort = 0;
+                SaveConfig();
+                _log.Info("切换为自动跟随最新端口。");
+                RefreshSnapshot();
                 return;
             }
 
@@ -1072,27 +1388,39 @@ namespace Moon
             if (!selected.HasValue)
             {
                 _updatingUi = true;
-                _rbManual.Checked = false;
-                _rbAuto.Checked = true;
+                _chkAutoFollow.Checked = true;
                 _updatingUi = false;
                 System.Media.SystemSounds.Beep.Play();
                 UpdateStatus();
                 return;
             }
-
-            SetManualMode(selected.Value);
+            SetManualLock(selected.Value);
         }
 
-        private void OnLockSelected(object sender, EventArgs e)
+        private void OnKeepWarmChanged(object sender, EventArgs e)
         {
-            int? selected = GetSelectedRowPort();
-            if (selected.HasValue)
+            if (_updatingUi)
             {
-                SetManualMode(selected.Value);
+                return;
             }
+
+            _keepWarm = _chkKeepWarm.Checked;
+            _config.KeepWarm = _keepWarm;
+            SaveConfig();
+            _warmGeneration++;
+            foreach (PortRuntimeState state in _runtimeStates.Values)
+            {
+                state.Health = new BackendHealthInfo();
+                state.LastWarmReferenceUtc = DateTime.MinValue;
+            }
+            _log.Info(_keepWarm
+                ? "已开启端口保活探测：间隔 " + _warmIntervalSeconds.ToString(CultureInfo.InvariantCulture) +
+                  " 秒，只读取 SSH banner 后关闭连接。"
+                : "已关闭端口保活探测。");
+            RefreshSnapshot();
         }
 
-        private void SetManualMode(int port)
+        private void SetManualLock(int port)
         {
             _manualMode = true;
             _lockedPort = port;
