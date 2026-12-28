@@ -18,12 +18,12 @@ $common = @(
     '/r:System.Core.dll'
 )
 
-$appOut = Join-Path $dist 'BastionPortRelay.exe'
+$appOut = Join-Path $dist 'Moon.exe'
 $appArgs = $common + @(
     '/target:winexe',
     ('/win32manifest:' + (Join-Path $src 'app.manifest')),
     ('/win32icon:' + (Join-Path $src 'app.ico')),
-    ('/resource:' + (Join-Path $src 'app.ico') + ',BastionPortRelay.app.ico'),
+    ('/resource:' + (Join-Path $src 'app.ico') + ',Moon.app.ico'),
     ('/out:' + $appOut),
     '/r:System.Drawing.dll',
     '/r:System.Windows.Forms.dll',
@@ -33,6 +33,14 @@ $appArgs = $common + @(
 & $csc @appArgs
 if ($LASTEXITCODE -ne 0) {
     throw "Application build failed with exit code $LASTEXITCODE"
+}
+
+# The build workspace can carry a Low mandatory label. Browsers and Explorer
+# launch a low-labeled executable at Low integrity, which blocks tray/registry
+# access. Mark only the build output as Medium so local builds launch normally.
+& icacls.exe $dist /setintegritylevel '(OI)(CI)M' /T /C /Q | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    throw "Failed to set Medium integrity label on build output"
 }
 
 Write-Host "Built: $appOut"

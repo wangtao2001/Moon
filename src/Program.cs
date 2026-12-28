@@ -5,18 +5,23 @@ using System.Drawing;
 using System.Globalization;
 using System.IO;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows.Forms;
+using Microsoft.Win32;
 
-[assembly: AssemblyTitle("BastionPortRelay")]
+[assembly: AssemblyTitle("Moon")]
 [assembly: AssemblyDescription("堡垒机隧道端口发现与固定入口转发")]
-[assembly: AssemblyVersion("1.0.0.0")]
-[assembly: AssemblyFileVersion("1.0.0.0")]
+[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyFileVersion("1.1.0.0")]
 
-namespace BastionPortRelay
+namespace Moon
 {
     internal static class Program
     {
+        private const string InstanceMutexName = "Local\\Moon.SingleInstance";
+        private const string ShowWindowEventName = "Local\\Moon.ShowWindow";
+
         [STAThread]
         private static int Main(string[] args)
         {
@@ -33,17 +38,22 @@ namespace BastionPortRelay
             }
 
             bool createdNew;
-            using (Mutex mutex = new Mutex(true, "Local\\BastionPortRelay.SingleInstance", out createdNew))
+            bool showEventCreated;
+            using (Mutex mutex = new Mutex(true, InstanceMutexName, out createdNew))
+            using (EventWaitHandle showWindowEvent = new EventWaitHandle(
+                false,
+                EventResetMode.AutoReset,
+                ShowWindowEventName,
+                out showEventCreated))
             {
                 if (!createdNew)
                 {
-                    if (!startMinimized)
+                    try
                     {
-                        MessageBox.Show(
-                            "堡垒机固定入口已经在运行。\r\n请到系统托盘双击它的图标打开窗口。",
-                            "堡垒机固定入口",
-                            MessageBoxButtons.OK,
-                            MessageBoxIcon.Information);
+                        showWindowEvent.Set();
+                    }
+                    catch
+                    {
                     }
                     return 0;
                 }
@@ -58,7 +68,7 @@ namespace BastionPortRelay
                     log.Error("界面线程异常：" + e.Exception.GetType().Name + ": " + e.Exception.Message);
                     MessageBox.Show(
                         "程序遇到未处理的界面错误：\r\n" + e.Exception.Message,
-                        "堡垒机固定入口",
+                        "Moon",
                         MessageBoxButtons.OK,
                         MessageBoxIcon.Error);
                 };
@@ -70,7 +80,7 @@ namespace BastionPortRelay
 
                 try
                 {
-                    using (MainForm form = new MainForm(log, startMinimized))
+                    using (MainForm form = new MainForm(log, startMinimized, showWindowEvent))
                     {
                         Application.Run(form);
                     }
@@ -79,8 +89,8 @@ namespace BastionPortRelay
                 {
                     log.Error("程序启动失败：" + ex.GetType().Name + ": " + ex.Message);
                     MessageBox.Show(
-                        "堡垒机固定入口启动失败：\r\n" + ex.Message,
-                        "堡垒机固定入口",
+                        "Moon 启动失败：\r\n" + ex.Message,
+                        "Moon",
                         MessageBoxButtons.OK,
                         MessageBoxIcon.Error);
                     return 1;
@@ -103,11 +113,16 @@ namespace BastionPortRelay
         private static readonly Color AccentColor = Color.FromArgb(24, 128, 74);
         private static readonly Color WarningColor = Color.FromArgb(181, 91, 12);
         private static readonly Color ErrorColor = Color.FromArgb(184, 48, 48);
+        private static readonly int TaskbarCreatedMessage = unchecked((int)RegisterWindowMessageW("TaskbarCreated"));
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern uint RegisterWindowMessageW(string message);
 
         private readonly FileLog _log;
         private readonly RelayConfig _config;
         private readonly TunnelPortTracker _tracker;
         private readonly bool _startMinimized;
+        private readonly EventWaitHandle _showWindowEvent;
         private readonly int? _initialHintPort;
         private readonly List<int> _displayedPorts;
         private readonly Icon _windowIcon;
@@ -121,6 +136,9 @@ namespace BastionPortRelay
         private bool _reallyExit;
         private bool _hintPending;
         private bool _discoveryErrorLogged;
+        private DateTime _trayPromotionUntilUtc;
+        private bool _trayPromotionLogged;
+        private volatile bool _exiting;
         private volatile int _selectedBackendPort;
 
         private System.Windows.Forms.Timer _timer;
@@ -137,7 +155,7 @@ namespace BastionPortRelay
         private Button _btnApply;
         private CheckBox _chkAutoStart;
 
-        public MainForm(FileLog log, bool startMinimized)
+        public MainForm(FileLog log, bool startMinimized, EventWaitHandle showWindowEvent)
         {
             _log = log;
             _config = RelayConfig.Load(AppPaths.ConfigFile);
@@ -145,6 +163,7 @@ namespace BastionPortRelay
             _lockedPort = _config.LockedPort;
             _tracker = new TunnelPortTracker();
             _startMinimized = startMinimized;
+            _showWindowEvent = showWindowEvent;
             _initialHintPort = XshellProfileHint.GetLatestLoopbackPort();
             _hintPending = true;
             _displayedPorts = new List<int>();
@@ -155,6 +174,7 @@ namespace BastionPortRelay
 
             BuildInterface();
             BuildTray();
+            _trayPromotionUntilUtc = DateTime.UtcNow.AddSeconds(30);
 
             this.Load += OnFormLoad;
             this.Shown += OnFormShown;
@@ -162,11 +182,21 @@ namespace BastionPortRelay
             this.FormClosed += OnFormClosed;
         }
 
+        protected override void WndProc(ref Message m)
+        {
+            if (TaskbarCreatedMessage != 0 && m.Msg == TaskbarCreatedMessage)
+            {
+                RestoreTrayIcon();
+                _log.Info("检测到 Windows 任务栏重建，已重新注册托盘图标。");
+            }
+            base.WndProc(ref m);
+        }
+
         private static Icon LoadAppIcon(Size size)
         {
             try
             {
-                using (Stream resource = Assembly.GetExecutingAssembly().GetManifestResourceStream("BastionPortRelay.app.ico"))
+                using (Stream resource = Assembly.GetExecutingAssembly().GetManifestResourceStream("Moon.app.ico"))
                 {
                     if (resource != null)
                     {
@@ -205,7 +235,7 @@ namespace BastionPortRelay
         private void BuildInterface()
         {
             this.SuspendLayout();
-            this.Text = "堡垒机固定入口";
+            this.Text = "Moon";
             this.ClientSize = new Size(716, 488);
             this.StartPosition = FormStartPosition.CenterScreen;
             this.FormBorderStyle = FormBorderStyle.FixedSingle;
@@ -218,7 +248,7 @@ namespace BastionPortRelay
             this.AutoScaleMode = AutoScaleMode.Dpi;
 
             Label title = new Label();
-            title.Text = "堡垒机固定入口";
+            title.Text = "Moon";
             title.Font = new Font(this.Font.FontFamily, 15F, FontStyle.Bold);
             title.ForeColor = TextColor;
             title.AutoSize = true;
@@ -442,7 +472,7 @@ namespace BastionPortRelay
 
             _notifyIcon = new NotifyIcon();
             _notifyIcon.Icon = _trayIcon;
-            _notifyIcon.Text = "堡垒机固定入口";
+            _notifyIcon.Text = "Moon";
             _notifyIcon.ContextMenuStrip = menu;
             _notifyIcon.Visible = true;
             _notifyIcon.DoubleClick += delegate { ShowFromTray(); };
@@ -481,6 +511,11 @@ namespace BastionPortRelay
             _timer.Interval = 500;
             _timer.Tick += delegate { RefreshSnapshot(); };
             _timer.Start();
+
+            Thread showListener = new Thread(ShowRequestLoop);
+            showListener.IsBackground = true;
+            showListener.Name = "Moon.ShowWindow";
+            showListener.Start();
         }
 
         private void OnFormShown(object sender, EventArgs e)
@@ -502,6 +537,7 @@ namespace BastionPortRelay
 
         private void OnFormClosed(object sender, FormClosedEventArgs e)
         {
+            _exiting = true;
             if (_timer != null)
             {
                 _timer.Stop();
@@ -527,9 +563,58 @@ namespace BastionPortRelay
             _log.Info("应用退出。");
         }
 
+        private void ShowRequestLoop()
+        {
+            while (!_exiting)
+            {
+                try
+                {
+                    _showWindowEvent.WaitOne();
+                }
+                catch (ObjectDisposedException)
+                {
+                    break;
+                }
+                catch
+                {
+                    break;
+                }
+
+                if (_exiting || this.IsDisposed)
+                {
+                    break;
+                }
+
+                try
+                {
+                    this.BeginInvoke(new MethodInvoker(delegate
+                    {
+                        if (_exiting || this.IsDisposed)
+                        {
+                            return;
+                        }
+                        RestoreTrayIcon();
+                        ShowFromTray();
+                        _log.Info("收到重复启动唤醒，已显示主窗口并刷新托盘图标。");
+                    }));
+                }
+                catch (ObjectDisposedException)
+                {
+                    break;
+                }
+                catch (InvalidOperationException)
+                {
+                    break;
+                }
+            }
+        }
+
         private void HideToTray()
         {
             this.Hide();
+            // Re-register while hidden so the icon cannot be left in a stale state
+            // by the taskbar when the main window closes.
+            RestoreTrayIcon();
         }
 
         private void ShowFromTray()
@@ -546,6 +631,131 @@ namespace BastionPortRelay
             }
             this.Activate();
             this.BringToFront();
+        }
+
+        private void RestoreTrayIcon()
+        {
+            if (_exiting || this.IsDisposed || _notifyIcon == null || _trayIcon == null)
+            {
+                return;
+            }
+
+            try
+            {
+                string tooltip = _notifyIcon.Text;
+                _notifyIcon.Visible = false;
+                _notifyIcon.Icon = _trayIcon;
+                _notifyIcon.Text = string.IsNullOrEmpty(tooltip) ? "Moon" : tooltip;
+                _notifyIcon.Visible = true;
+                DateTime target = DateTime.UtcNow.AddSeconds(8);
+                if (target > _trayPromotionUntilUtc)
+                {
+                    _trayPromotionUntilUtc = target;
+                }
+            }
+            catch (Exception ex)
+            {
+                _log.Warn("重新注册托盘图标失败：" + ex.GetType().Name + ": " + ex.Message);
+            }
+        }
+
+        private void TryPromoteOwnTrayIconIfNeeded()
+        {
+            if (DateTime.UtcNow > _trayPromotionUntilUtc)
+            {
+                return;
+            }
+
+            bool changed = false;
+            try
+            {
+                string executable = Path.GetFullPath(Application.ExecutablePath);
+                using (RegistryKey root = Registry.CurrentUser.OpenSubKey(
+                    @"Control Panel\NotifyIconSettings",
+                    true))
+                {
+                    if (root != null)
+                    {
+                        foreach (string subKeyName in root.GetSubKeyNames())
+                        {
+                            try
+                            {
+                                using (RegistryKey entry = root.OpenSubKey(subKeyName, true))
+                                {
+                                    if (entry == null)
+                                    {
+                                        continue;
+                                    }
+
+                                    string storedPath = entry.GetValue("ExecutablePath") as string;
+                                    if (string.IsNullOrEmpty(storedPath))
+                                    {
+                                        continue;
+                                    }
+
+                                    string expandedPath;
+                                    string fullPath;
+                                    try
+                                    {
+                                        expandedPath = Environment.ExpandEnvironmentVariables(storedPath);
+                                        fullPath = Path.GetFullPath(expandedPath);
+                                    }
+                                    catch
+                                    {
+                                        continue;
+                                    }
+
+                                    if (!string.Equals(fullPath, executable, StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        continue;
+                                    }
+
+                                    string initialTooltip = entry.GetValue(
+                                        "InitialTooltip",
+                                        null,
+                                        RegistryValueOptions.DoNotExpandEnvironmentNames) as string;
+                                    if (initialTooltip != "Moon")
+                                    {
+                                        entry.SetValue("InitialTooltip", "Moon", RegistryValueKind.String);
+                                    }
+
+                                    object promoted = entry.GetValue(
+                                        "IsPromoted",
+                                        null,
+                                        RegistryValueOptions.DoNotExpandEnvironmentNames);
+                                    // Explorer writes IsPromoted=0 when the icon is first
+                                    // registered, often just after the first timer tick. Keep
+                                    // checking during the startup window and promote our own
+                                    // entry whenever Explorer resets it. Windows applies the
+                                    // change to a live icon immediately.
+                                    int promotedValue = promoted is int ? (int)promoted : -1;
+                                    if (promotedValue != 1)
+                                    {
+                                        entry.SetValue("IsPromoted", 1, RegistryValueKind.DWord);
+                                        changed = true;
+                                    }
+                                }
+                            }
+                            catch
+                            {
+                                // Other applications' tray entries are not required reading.
+                            }
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                _trayPromotionUntilUtc = DateTime.MinValue;
+                _log.Warn("检查托盘图标显示设置失败：" + ex.GetType().Name + ": " + ex.Message);
+                return;
+            }
+
+            if (changed && !_trayPromotionLogged)
+            {
+                _trayPromotionLogged = true;
+                _log.Info("已把本程序托盘图标设为在任务栏通知区域显示。");
+            }
         }
 
         private void ExitApplication()
@@ -796,13 +1006,13 @@ namespace BastionPortRelay
             string trayText;
             if (!listening)
             {
-                trayText = "堡垒机入口异常";
+                trayText = "Moon 异常";
             }
             else if (_selectedBackendPort > 0)
             {
                 trayText = string.Format(
                     CultureInfo.InvariantCulture,
-                    "堡垒机入口 :{0} → :{1}",
+                    "Moon :{0} → :{1}",
                     _config.FixedPort,
                     _selectedBackendPort);
             }
@@ -810,13 +1020,14 @@ namespace BastionPortRelay
             {
                 trayText = string.Format(
                     CultureInfo.InvariantCulture,
-                    "堡垒机入口 :{0}（等待隧道）",
+                    "Moon :{0}（等待隧道）",
                     _config.FixedPort);
             }
             if (_notifyIcon != null)
             {
                 _notifyIcon.Text = trayText.Length <= 63 ? trayText : trayText.Substring(0, 63);
             }
+            TryPromoteOwnTrayIconIfNeeded();
         }
 
         private void SaveConfig()

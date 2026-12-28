@@ -14,11 +14,11 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Win32;
 
-namespace BastionPortRelay
+namespace Moon
 {
     public static class AppPaths
     {
-        public const string AppName = "BastionPortRelay";
+        public const string AppName = "Moon";
 
         public static string ConfigDirectory
         {
@@ -148,7 +148,7 @@ namespace BastionPortRelay
 
             string[] lines = new string[]
             {
-                "# BastionPortRelay configuration",
+                "# Moon configuration",
                 "[relay]",
                 "FixedPort=" + FixedPort.ToString(CultureInfo.InvariantCulture),
                 "Mode=" + (ManualMode ? "manual" : "auto"),
@@ -1143,7 +1143,7 @@ namespace BastionPortRelay
     public static class AutoStartManager
     {
         private const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
-        private const string ValueName = "BastionPortRelay";
+        private const string ValueName = "Moon";
 
         public static bool IsEnabled()
         {
